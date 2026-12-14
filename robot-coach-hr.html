@@ -25,6 +25,7 @@ p{margin:0;color:var(--dim);font-size:14px}
 <div id="hrbox">
 <div class="row"><button id="hr">Connect heart rate</button><label>Age <input id="age" type="number" min="15" max="90"></label></div>
 <div id="bpm" style="text-align:center;font-size:44px;font-weight:800">-- bpm</div>
+<label><input type="checkbox" id="coach" checked> Heart rate coach (changes the pace in hard rounds)</label>
 <p id="hrmsg">On your watch, turn on Broadcast Heart Rate, then tap Connect. Enter your age to see zones.</p>
 </div>
 <div id="alert" role="alert" hidden></div>
@@ -36,6 +37,7 @@ p{margin:0;color:var(--dim);font-size:14px}
 </div>
 <div class="row"><select id="stance" aria-label="Stance"><option value="L">Left foot forward</option><option value="R">Right foot forward</option></select><button id="voice">Voice on</button></div>
 <div class="row"><label><input type="checkbox" id="ducks" checked> Ducks</label><label><input type="checkbox" id="knees"> Knees</label><label><input type="checkbox" id="boss" checked> Boss round</label></div>
+<div class="row"><label><input type="checkbox" id="feet" checked> Footwork</label><label><input type="checkbox" id="punchout" checked> Punch-out finisher</label><label><input type="checkbox" id="nonstop" checked> Short gaps</label><label><input type="checkbox" id="march" checked> Move on easy rounds</label></div>
 <div class="row"><select id="speed" aria-label="Move speed"><option value="1.35">Slow moves</option><option value="1" selected>Normal moves</option><option value="0.7">Fast moves</option></select></div>
 <div class="row"><select id="learn" aria-label="Learn mode"><option value="">Learn mode: off</option></select></div>
 <p id="tip"></p>
@@ -51,7 +53,7 @@ p{margin:0;color:var(--dim);font-size:14px}
 </main>
 <script>
 const $=id=>document.getElementById(id),cv=$("c"),g=cv.getContext("2d");
-const names={1:"JAB",2:"CROSS",3:"LEAD HOOK",4:"REAR HOOK",5:"LEAD UPPERCUT",6:"REAR UPPERCUT",N:"KNEE",D:"DUCK",S:"SLIP"};
+const names={1:"JAB",2:"CROSS",3:"LEAD HOOK",4:"REAR HOOK",5:"LEAD UPPERCUT",6:"REAR UPPERCUT",N:"KNEE",D:"DUCK",S:"SLIP",f:"STEP FORWARD",b:"STEP BACK",l:"STEP LEFT",r:"STEP RIGHT"};
 const tiers=[["1","12","112","123","12D","12S2","56","125"],["1212","232","34","1256","3263"],["1234","111222","121D2","12563","1232S2"]];
 const combos=tiers[0];
 const tips={1:"Front hand straight out and straight back. Keep the other hand by your chin.",2:"Turn your back hip and heel as the back hand goes straight out.",3:"Front arm bent like a hook. Turn your hips, not just your arm.",4:"Back arm bent. Pivot on your back foot and keep it short.",5:"Dip your knees a little and drive the front fist up. Don't wind up.",6:"Dip, turn your back hip and drive the fist up.",N:"Hold something if needed. Lift the knee only as high as is comfortable.",D:"Bend your knees, not your back. Keep your eyes forward.",S:"Move your head just off the center line with a small knee bend."};
@@ -59,7 +61,7 @@ const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch(e){re
 const keep=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}};
 let history=load("coachLog",[]),mine=load("coachCombos",[]),draft=[],active=0,roundsDone=0;
 const rank=()=>1+Math.floor(history.length/3);
-let steps=[],i=0,t=0,running=false,last=0,seq=[],k=0,mt=0,gap=0,voice=true,ac=null,lock=null,lastBeep=-1;
+let pace=1,po=false,coachClock=0,steps=[],i=0,t=0,running=false,last=0,seq=[],k=0,mt=0,gap=0,voice=true,ac=null,lock=null,lastBeep=-1;
 function build(){
  const hard=Math.min(45,+$("level").value+5*Math.min(rank()-1,2)),total=+$("len").value*60,warm=total>600?180:90,cool=total>600?120:60;
  steps=[{n:"Warm-up",d:warm,type:"warm"}];
@@ -70,14 +72,16 @@ function build(){
 }
 const say=s=>{if(!voice||!window.speechSynthesis)return;speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(s);u.rate=1.15;speechSynthesis.speak(u)};
 function beep(f){if(!ac)return;const o=ac.createOscillator(),a=ac.createGain();o.frequency.value=f;a.gain.value=.25;o.connect(a).connect(ac.destination);o.start();o.stop(ac.currentTime+.15)}
-function enter(n){i=n;t=0;seq=[];k=0;mt=0;gap=1.2;lastBeep=-1;const s=steps[i];if(running){beep(s.type==="hard"?900:500);say({warm:"Warm up. Follow me, nice and easy",hard:"Go",easy:"Easy. Keep your feet moving",cool:"Cooldown. Walk it out"}[s.type])}}
-const moveTime=()=>$("learn").value?3.5:({hard:1,warm:1.5,easy:1.4,cool:1})[steps[i].type]*+$("speed").value*(steps[i].boss?.75:1);
+function enter(n){po=false;coachClock=0;i=n;t=0;seq=[];k=0;mt=0;gap=1.2;lastBeep=-1;const s=steps[i];if(running){beep(s.type==="hard"?900:500);say({warm:"Warm up. Follow me, nice and easy",hard:"Go",easy:"Easy. Keep your feet moving",cool:"Cooldown. Walk it out"}[s.type])}}
+const moveTime=()=>$("learn").value?3.5:(po?.45:({hard:1,warm:1.5,easy:1.4,cool:1})[steps[i].type]*(steps[i].boss?.75:1)*(steps[i].type==="hard"?pace:1))*+$("speed").value;
 function step(dt){
  t+=dt;active+=dt;tickHr();if(!running)return;const s=steps[i],left=s.d-t;
  if(left<=0){if(s.type==="hard"){roundsDone++;if(!steps.slice(i+1).some(x=>x.type==="hard"))recAt={bpm:now_bpm,t:active}}
   if(i===steps.length-1){finish();return}enter(i+1);return}
  const c=Math.ceil(left);if(c<=3&&c!==lastBeep){lastBeep=c;beep(650)}
  if(s.type==="cool")return;
+ if(s.type==="easy"&&$("march").checked){seq=[];return}
+ if(s.type==="hard"&&$("punchout").checked&&left<=10&&!po){po=true;seq=[..."12".repeat(20)];k=0;mt=0;gap=0;say("Punch out! Fast jab cross")}
  if(gap>0){gap-=dt;if(gap<=0){
    let pool=s.type==="hard"?tiers.slice(0,Math.min(rank(),3)).flat().filter(c=>c!=="1"):s.type==="warm"?["1","12","112","123"]:["1","12"];
    if($("knees").checked&&s.type==="hard")pool=pool.concat(["12N","NN","565N"]);
@@ -85,14 +89,14 @@ function step(dt){
    let pick=pool[Math.floor(Math.random()*pool.length)];
    if(!$("ducks").checked)pick=pick.replace(/D/g,"");
    if(!$("knees").checked)pick=pick.replace(/N/g,"");
-   seq=[...(pick||"12")];k=0;mt=0;say(seq.map(m=>names[m].toLowerCase()).join(", "))}
+   seq=[...(pick||"12")];if($("feet").checked&&s.type==="hard")seq.push("fblr"[Math.floor(Math.random()*4)]);k=0;mt=0;say(seq.map(m=>names[m].toLowerCase()).join(", "))}
   return}
- mt+=dt;if(mt>=moveTime()*(seq[k]==="N"?1.35:1)){mt=0;k++;if(k>=seq.length){seq=[];gap={hard:.6,warm:2,easy:2.5}[s.type]}}
+ mt+=dt;if(mt>=moveTime()*(seq[k]==="N"?1.35:1)){mt=0;k++;if(k>=seq.length){seq=[];gap={hard:$("nonstop").checked?.05:.6,warm:2,easy:2.5}[s.type]}}
 }
 function box(x,y,w,h,r,c){g.fillStyle=c;g.beginPath();g.roundRect?g.roundRect(x,y,w,h,r):g.rect(x,y,w,h);g.fill()}
 function ball(x,y,r,c){g.fillStyle=c;g.beginPath();g.arc(x,y,r,0,7);g.fill();g.lineWidth=5;g.strokeStyle="#0b0d12";g.stroke()}
 function text(s,x,y,size,c){g.font=`800 ${size}px system-ui`;g.textAlign="center";g.fillStyle=c;g.fillText(s,x,y)}
-const colors={1:"#ffc93c",2:"#3fb6ff",3:"#4be08a",4:"#d18bff",D:"#ff8a3d",S:"#ff8a3d",5:"#ff6fae",6:"#2fe0d0",F:"#ff9f43",K:"#ff5a4f",N:"#f4f4f4"};
+const colors={1:"#ffc93c",2:"#3fb6ff",3:"#4be08a",4:"#d18bff",D:"#ff8a3d",S:"#ff8a3d",5:"#ff6fae",6:"#2fe0d0",F:"#ff9f43",K:"#ff5a4f",N:"#f4f4f4",f:"#ff8a3d",b:"#ff8a3d",l:"#ff8a3d",r:"#ff8a3d"};
 /* seen from behind, so the robot's left is your left */
 function punchPath(n){
  const lead=$("stance").value==="L"?-1:1,side="135".includes(n)?lead:-lead,hook=n==="3"||n==="4",up=n==="5"||n==="6";
@@ -111,7 +115,9 @@ function draw(now){
  text(s.n.toUpperCase(),300,34,24,"#fff");
  const left=Math.max(0,Math.ceil(s.d-t));text(Math.floor(left/60)+":"+String(left%60).padStart(2,"0"),300,88,54,"#fff");
  const bounce=running?Math.abs(Math.sin(now/(s.type==="hard"?170:300)))*8:0;
- const move=Math.sin(q*Math.PI),dx=m==="S"?move*95:0,dy=bounce+(m==="D"?move*90:0);
+ const move=Math.sin(q*Math.PI),resting=s.type==="easy"&&$("march").checked&&!m&&!$("learn").value,shuffle=resting&&Math.floor(t/10)%2===1;
+ const dx=m==="S"?move*95:m==="l"?-move*90:m==="r"?move*90:shuffle&&running?Math.sin(now/320)*70:0;
+ const dy=bounce+(m==="D"?move*90:m==="f"?-move*45:m==="b"?move*35:0);
  /* target pad */
  const hit=p>=.95&&/\d/.test(m||"");
  ball(300,175,hit?54:44,hit?colors[m]:"#3a4454");ball(300,175,16,"#222a36");
@@ -119,7 +125,7 @@ function draw(now){
  g.save();g.translate(dx,dy);
  box(220,330,160,150,34,s.boss?"#8f2f2a":"#8b98a9");box(275,350,50,105,14,"#667386");
  box(282,305,36,35,6,"#667386");box(240,210,120,105,34,"#aab5c4");box(266,238,68,36,12,"#667386");
- const leg=(side)=>{g.lineCap=g.lineJoin="round";g.strokeStyle="#667386";g.lineWidth=42;g.beginPath();g.moveTo(300+side*42,465);g.lineTo(300+side*55,525);g.stroke()};
+ const leg=(side)=>{g.lineCap=g.lineJoin="round";g.strokeStyle="#667386";g.lineWidth=42;g.beginPath();const lift=resting&&!shuffle&&running?Math.max(0,side*Math.sin(now/180))*35:0;g.moveTo(300+side*42,465);g.lineTo(300+side*(55+lift*.6),525-lift);g.stroke()};
  const lead=$("stance").value==="L"?-1:1,kside=-lead,kicking=m==="N";
  for(const side of[-1,1])if(!kicking||side!==kside)leg(side);
  for(const n of["1","2"]){
@@ -141,9 +147,13 @@ function draw(now){
  }
  g.restore();
  if(m==="D")arrow(110,220,0,150,colors.D);
+ if(m==="f")arrow(90,400,0,-160,colors.f);
+ if(m==="b")arrow(90,240,0,160,colors.b);
+ if(m==="l")arrow(220,515,-140,0,colors.l);
+ if(m==="r")arrow(380,515,140,0,colors.r);
  if(m==="S")arrow(390,250,130,0,colors.S);
  box(0,545,600,95,0,"#10131a");
- const label=m?names[m]:s.type==="cool"?"STRETCH AND BREATHE":running?"STAY ON YOUR TOES":"TAP START";
+ const label=m?names[m]:resting&&running?(shuffle?"SHUFFLE SIDE TO SIDE":"MARCH IN PLACE"):s.type==="cool"?"STRETCH AND BREATHE":running?"STAY ON YOUR TOES":"TAP START";
  text(label,300,590,m?52:34,m?colors[m]:"#ffc93c");
  if(m){const hand=/\d/.test(m)?(punchPath(m).side<0?"LEFT hand  ·  ":"RIGHT hand  ·  "):m==="N"?($("stance").value==="L"?"RIGHT leg  ·  ":"LEFT leg  ·  "):"";text(hand+seq.map(a=>names[a].toLowerCase()).join(", "),300,625,seq.length>3?16:20,"#cbd5e1")}
 }
@@ -160,7 +170,7 @@ $("go").onclick=()=>{
  navigator.wakeLock?.request("screen").then(l=>lock=l).catch(()=>{});
 };
 $("skip").onclick=()=>enter(Math.min(i+1,steps.length-1));
-function reset(){stop();$("go").textContent="Start";active=roundsDone=peak=sum=count=0;recAt=null;rec=null;$("alert").hidden=true;build();enter(0)}
+function reset(){stop();$("go").textContent="Start";pace=1;active=roundsDone=peak=sum=count=0;recAt=null;rec=null;$("alert").hidden=true;build();enter(0)}
 $("reset").onclick=reset;$("level").onchange=reset;$("len").onchange=reset;$("boss").onchange=reset;
 $("voice").onclick=()=>{voice=!voice;$("voice").textContent=voice?"Voice on":"Voice off";if(!voice)window.speechSynthesis&&speechSynthesis.cancel()};
 /* log */
@@ -207,8 +217,11 @@ function tickHr(){
  if(Date.now()-hrClock<1000)return;hrClock=Date.now();
  const fresh=Date.now()-lastHr<5000&&now_bpm>0;
  if(recAt&&active-recAt.t>=60){if(fresh&&recAt.bpm){rec=recAt.bpm-now_bpm;hrmsg("Recovery: down "+rec+" beats in one minute")}recAt=null}
- if(!fresh){highFor=lowFor=0;return}
+ if(!fresh){highFor=lowFor=0;pace=1;return}
  const max=maxHr();
+ if($("coach").checked&&max&&steps[i].type==="hard"&&t>=10&&++coachClock>=8){coachClock=0;const was=pace;
+  if(now_bpm>=60&&now_bpm<max*.7)pace=Math.max(.75,pace-.08);else if(now_bpm>max*.85)pace=Math.min(1.4,pace+.15);
+  if(pace!==was)hrmsg(pace<was?"Coach: picking up the pace":"Coach: easing off")}
  highFor=max&&now_bpm>=max*.9?highFor+1:0;
  lowFor=steps[i].type==="hard"&&t>10&&now_bpm<60?lowFor+1:0;
  if(highFor===10)warn("Heart rate is very high. Slow down and rest.");
