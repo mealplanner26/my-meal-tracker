@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Camera boxing</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:#14171c;color:#f3f1ea;font:16px/1.4 system-ui,sans-serif}
+main{max-width:900px;margin:0 auto;padding:12px;display:flex;flex-direction:column;gap:10px}
+h1{margin:0;font-size:22px}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+select,button{font:inherit;color:inherit;background:#252b34;border:1px solid #444c59;border-radius:10px;padding:10px;flex:1;min-width:130px}
+#go{background:#ffc93c;color:#14171c;border:0;font-weight:700;font-size:20px}
+canvas{width:100%;background:#000;border-radius:14px}
+p{margin:0;color:#a2a9b5}
+#report{background:#252b34;border-radius:12px;padding:14px;white-space:pre-line}
+</style>
+</head>
+<body>
+<main>
+<h1>Camera boxing</h1>
+<div class="row">
+<select id="mode" aria-label="Game"><option value="fight">Fight the computer</option><option value="targets">Smash what flies at you</option><option value="combos">Pad work: copy the combos</option></select>
+<select id="len" aria-label="Round length"><option value="60">1 minute</option><option value="120">2 minutes</option><option value="180">3 minutes</option></select>
+<select id="level" aria-label="Difficulty"><option value="1.6">Easy</option><option value="1.1">Medium</option><option value="0.75">Hard</option></select>
+<select id="stance" aria-label="Stance"><option value="L">Left foot forward</option><option value="R">Right foot forward</option></select>
+</div>
+<div class="row"><button id="go">Start</button></div>
+<canvas id="c" width="640" height="480"></canvas>
+<div id="report" hidden></div>
+<p>Prop the device at chest height and step back until your head, hips and both hands are in view. Clear the space around you. Jab is your front hand, cross is your back hand.</p>
+<p>Breathe out on every punch. Stop for chest pain, groin pain or a bulge, feeling faint, wheezing or throat swelling.</p>
+</main>
+<script type="module">
+const V="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL="https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+const $=id=>document.getElementById(id), cv=$("c"), g=cv.getContext("2d"), video=document.createElement("video");
+video.playsInline=true;video.muted=true;
+let pose=null,stream=null,S=null,raf=0,ac=null,lock=null;
+
+const say=t=>{if(!window.speechSynthesis)return;speechSynthesis.cancel();speechSynthesis.speak(new SpeechSynthesisUtterance(t))};
+function beep(f){if(!ac)return;const o=ac.createOscillator(),a=ac.createGain();o.frequency.value=f;a.gain.value=.25;o.connect(a).connect(ac.destination);o.start();o.stop(ac.currentTime+.12)}
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y,(a.z||0)-(b.z||0));
+const rnd=a=>a[Math.floor(Math.random()*a.length)];
+const msg=(t,now,dur=900)=>{S.msg=t;S.msgEnd=now+dur};
+
+async function load(){
+  if(pose)return;
+  const {PoseLandmarker,FilesetResolver}=await import(V+"/vision_bundle.mjs");
+  const files=await FilesetResolver.forVisionTasks(V+"/wasm");
+  pose=await PoseLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:MODEL},runningMode:"VIDEO",numPoses:1});
+}
+
+function newState(now){
+  return{mode:$("mode").value,level:+$("level").value,len:+$("len").value,phase:"setup",t0:now,end:0,base:null,msg:"",msgEnd:0,
+    hands:{L:{armed:false,reach:0,t:now,x:0,y:0,v:0,in:false},R:{armed:false,reach:0,t:now,x:0,y:0,v:0,in:false}},
+    punches:0,speeds:[],exts:[],guardOn:0,frames:0,thrown:0,avoided:0,score:0,
+    me:100,foe:100,hitAt:-999,hurtAt:-999,mitt:{"1":-999,"2":-999},fx:[],swing:null,head:{x:320,y:140},wr:[],sw:120,kos:0,atk:null,nextAtk:now+3000,openUntil:0,target:null,combo:null,done:0,tried:0};
+}
+
+/* one punch = arm goes from bent to nearly straight while the hand is up */
+function readArm(side,lm,w,now,sw){
+  const [s,e,wr]=side==="L"?[11,13,15]:[12,14,16];
+  const h=S.hands[side];
+  if((lm[wr].visibility??1)<.5){h.armed=false;h.v=0;return}
+  const reach=dist(w[s],w[wr])/(dist(w[s],w[e])+dist(w[e],w[wr])||1);
+  const dt=Math.max((now-h.t)/1000,.001);
+  const x=lm[wr].x*cv.width,y=lm[wr].y*cv.height;
+  h.v=Math.hypot(x-h.x,y-h.y)/sw/dt;
+  const up=w[wr].y-w[s].y<.25;
+  if(reach<.72){h.armed=true;h.minT=now;h.min=reach}
+  if(h.armed&&up&&reach>.86){
+    h.armed=false;
+    const secs=Math.max((now-h.minT)/1000,.05);
+    punch(side,reach,(reach-h.min)/secs,now);
+  }
+  Object.assign(h,{reach,t:now,x,y});
+}
+
+function punch(side,ext,speed,now){
+  if(S.phase!=="play")return;
+  const type=side===$("stance").value?"1":"2";
+  S.punches++;S.hitAt=now;if(S.mode==="fight")S.fx.push({x:cv.width/2+(type==="1"?-35:35),y:cv.height*.3,t:now,w:now<S.openUntil?"POW!":"hit"});S.exts.push(Math.min(ext,1));S.speeds.push(speed);beep(type==="1"?600:420);
+  if(S.mode==="fight"){
+    const open=now<S.openUntil;
+    S.foe-=open?6:2;S.score+=open?30:10;
+    if(S.foe<=0){S.kos++;S.foe=100;S.score+=500;msg("Knockdown!",now,1500);say("Knockdown")}
+  }
+  if(S.mode==="combos"&&S.combo){
+    const c=S.combo;
+    if(c.seq[c.i]===type){S.mitt[type]=now;c.i++;if(c.i===c.seq.length){S.done++;S.score+=100*c.seq.length;msg("Good",now);S.combo=null;S.wait=now+700}}
+    else c.i=0;
+  }
+}
+
+function fight(now,d){
+  if(!S.atk&&now>S.nextAtk&&now>S.openUntil){
+    const a=rnd([{name:"Straight",tip:"Block or slip",ok:["guard","left","right"]},
+      {name:"Hook",tip:"Block or duck",ok:["guard","duck"]},
+      {name:"Big swing",tip:"Duck!",ok:["duck"]}]);
+    const dur=S.level*1000+200;S.atk={...a,hit:now+dur,dur,side:Math.random()<.5?-1:1,x:S.head.x,y:S.head.y};S.thrown++;say(a.name);
+  }
+  if(S.atk&&now>=S.atk.hit){
+    const safe=S.atk.ok.some(k=>d[k]);
+    S.swing={...S.atk,at:now,landed:!safe};
+    if(!safe)S.hurtAt=now;
+    if(safe){S.avoided++;S.score+=50;S.openUntil=now+1800;msg("Hit back!",now)}
+    else{S.me-=12;beep(150);msg("You got hit",now);if(S.me<=0){S.me=100;S.score=Math.max(0,S.score-300);msg("Down! Get up",now,1500)}}
+    S.atk=null;S.nextAtk=now+1200+Math.random()*1500*S.level;
+  }
+}
+
+function targets(now,lm,sw){
+  if(!S.target){
+    const b=S.base,side=Math.random()<.5?-1:1,W=cv.width,H=cv.height;
+    const x=b.sx*W+side*(.4+Math.random()*.6)*sw, y=b.sy*H+(Math.random()-.6)*sw, r=Math.max(sw*.4,34);
+    const dur=S.level*1300+600;
+    S.target={x:Math.min(W-r,Math.max(r,x)),y:Math.min(H-r,Math.max(r,y)),r,start:now,end:now+dur};S.thrown++;
+  }
+  const t=S.target,p=(now-t.start)/(t.end-t.start);
+  if(p>=1){S.target=null;S.hurtAt=now;beep(150);msg("Missed",now,500);return}
+  if(p<.45)return;
+  for(const h of Object.values(S.hands)){
+    if(Math.hypot(h.x-t.x,h.y-t.y)<t.r&&h.v>1.2){S.avoided++;S.score+=100;beep(880);S.fx.push({x:t.x,y:t.y,t:now,w:"SMASH!"});S.target=null;return}
+  }
+}
+
+function combos(now){
+  if(S.combo&&now>S.combo.end){msg("Too slow",now);S.combo=null;S.wait=now+700}
+  if(!S.combo&&now>(S.wait||0)){
+    const seq=rnd(["1","12","112","21","1212","121","22","111"]).split("");
+    S.combo={seq,i:0,end:now+1500+seq.length*S.level*700};S.tried++;
+    say(seq.map(n=>n==="1"?"jab":"cross").join(", "));
+  }
+}
+
+function update(lm,w,now){
+  const sw=Math.max(Math.abs(lm[11].x-lm[12].x)*cv.width,40);
+  const nose=lm[0],sy=(lm[11].y+lm[12].y)/2,sx=(lm[11].x+lm[12].x)/2;
+  S.head={x:(1-nose.x)*cv.width,y:nose.y*cv.height};S.sw=sw;
+  if(S.phase==="setup"){
+    const seen=[0,11,12].every(i=>(lm[i].visibility??1)>.5);
+    if(!seen){S.t0=now;return}
+    if(now-S.t0>5000){S.base={x:nose.x,y:nose.y,sx,sy};S.phase="play";S.end=now+S.len*1000;S.nextAtk=now+2000;say("Fight")}
+  }
+  readArm("L",lm,w,now,sw);readArm("R",lm,w,now,sw);
+  if(S.phase!=="play")return;
+  const guard=[15,16].every(i=>lm[i].y*cv.height<sy*cv.height+sw*.3&&Math.abs(lm[i].x-nose.x)*cv.width<sw*.9);
+  const dx=(nose.x-S.base.x)*cv.width/sw, dy=(nose.y-S.base.y)*cv.height/sw;
+  /* the picture is mirrored, so image +x is the player's left */
+  const d={guard,left:dx>.3,right:dx<-.3,duck:dy>.35};
+  S.frames++;if(guard)S.guardOn++;
+  if(S.mode==="fight")fight(now,d);else if(S.mode==="targets")targets(now,lm,sw);else combos(now);
+}
+
+function text(t,x,y,size,color="#fff"){g.font=`700 ${size}px system-ui`;g.textAlign="center";g.lineWidth=5;g.strokeStyle="#000";g.strokeText(t,x,y);g.fillStyle=color;g.fillText(t,x,y)}
+
+function ball(x,y,r,c){g.fillStyle=c;g.strokeStyle="#000";g.lineWidth=Math.max(2,r*.1);g.beginPath();g.arc(x,y,r,0,7);g.fill();g.stroke()}
+function glove(x,y,r,c){ball(x,y,r,c);ball(x+r*.6,y+r*.25,r*.38,c);g.fillStyle="#fff6";g.beginPath();g.arc(x-r*.3,y-r*.35,r*.22,0,7);g.fill()}
+const mix=(a,b,k)=>a+(b-a)*k;
+
+/* the computer boxer: bobs, steps in to attack, snaps back when hit */
+function opponent(now){
+  const W=cv.width,H=cv.height,u=H/480,a=S.atk,sw=S.swing;
+  const p=a?1-Math.max(0,a.hit-now)/a.dur:0;
+  const recoil=Math.max(0,1-(now-S.hitAt)/220);
+  const open=S.mode==="fight"&&now<S.openUntil;
+  const pads=S.mode==="combos";
+  const x=W/2+Math.sin(now/600)*W*.07+(open?Math.sin(now/90)*6:0);
+  const y=H*.34+Math.sin(now/230)*5*u;
+  const z=u*(1+.35*p-.18*recoil);
+  g.save();g.globalAlpha=.94;
+  g.fillStyle="#2c3442";g.strokeStyle="#000";g.lineWidth=4;
+  g.beginPath();g.moveTo(x-95*z,y+75*z);g.lineTo(x+95*z,y+75*z);g.lineTo(x+55*z,H+20);g.lineTo(x-55*z,H+20);g.closePath();g.fill();g.stroke();
+  const hy=y-recoil*18*u;
+  ball(x,hy,58*z,recoil>0?"#ffd9a8":"#c98d62");
+  g.fillStyle="#c8322b";g.fillRect(x-58*z,hy-38*z,116*z,18*z);
+  g.fillStyle="#000";g.strokeStyle="#000";g.lineWidth=5*z;
+  for(const s of[-1,1]){
+    g.beginPath();g.arc(x+s*20*z,hy-4*z,(recoil>0?3:7)*z,0,7);g.fill();
+    g.beginPath();g.moveTo(x+s*34*z,hy-22*z);g.lineTo(x+s*9*z,hy-(open?22:13)*z);g.stroke();
+  }
+  g.beginPath();if(open)g.arc(x,hy+26*z,10*z,0,7);else{g.moveTo(x-18*z,hy+26*z);g.lineTo(x+18*z,hy+26*z)}g.stroke();
+
+  for(const s of[-1,1]){
+    const n=s<0?"1":"2";
+    let gx=x+s*(open||pads?125:68)*z, gy=y+(open?150:pads?20:55)*z+Math.sin(now/170+s)*6*u, r=34*z;
+    if(a&&a.side===s){
+      const k=p*p;
+      if(a.name==="Straight"){gx=mix(gx,a.x,k);gy=mix(gy,a.y,k);r=mix(r,120*u,k)}
+      else{const wide=a.name==="Hook"?.34:.48;
+        if(p<.45){const q=p/.45;gx=mix(gx,x+s*W*wide,q);gy=mix(gy,y-(a.name==="Hook"?0:70*u),q);r=mix(r,48*u,q)}
+        else{const q=((p-.45)/.55)**2;gx=mix(x+s*W*wide,a.x,q);gy=mix(y-(a.name==="Hook"?0:70*u),a.y,q);r=mix(48*u,(a.name==="Hook"?115:145)*u,q)}
+      }
+    }else if(sw&&sw.side===s&&now-sw.at<260){
+      const q=(now-sw.at)/260;gx=mix(sw.x-(sw.name==="Straight"?0:s*120*u),gx,q);gy=mix(sw.y,gy,q);r=mix(130*u,r,q);
+    }
+    if(pads){
+      const want=S.combo&&S.combo.seq[S.combo.i]===n,push=Math.max(0,1-(now-S.mitt[n])/200);
+      ball(gx,gy,(52-16*push)*u,want?"#ffc93c":"#59616f");text(n,gx,gy+13,38);
+    }else{
+      g.strokeStyle="#c98d62";g.lineWidth=20*z;g.lineCap="round";g.beginPath();g.moveTo(x+s*75*z,y+90*z);g.lineTo(gx,gy);g.stroke();
+      glove(gx,gy,r,"#d8362f");
+    }
+  }
+  g.restore();
+}
+
+function draw(lm,now){
+  const W=cv.width,H=cv.height,u=H/480;
+  const hurt=Math.max(0,1-(now-S.hurtAt)/350);
+  g.save();
+  if(hurt)g.translate((Math.random()-.5)*26*hurt,(Math.random()-.5)*26*hurt);
+  g.save();g.translate(W,0);g.scale(-1,1);g.drawImage(video,0,0,W,H);g.restore();
+  if(S.phase==="play"){
+    g.fillStyle="#0c101866";g.fillRect(0,0,W,H);
+    if(S.mode!=="targets")opponent(now);
+    const t=S.target;
+    if(S.mode==="targets"&&t){
+      const p=Math.min(1,(now-t.start)/(t.end-t.start));
+      const x=mix(W/2,t.x,p),y=mix(H*.3,t.y,p),r=t.r*(.25+1.05*p*p);
+      if(p>=.45){g.strokeStyle="#2fbf71";g.lineWidth=6;g.beginPath();g.arc(t.x,t.y,t.r*1.25,0,7);g.stroke()}
+      glove(x,y,r,p>=.45?"#ff7a1a":"#8b2a25");
+    }
+  }
+  if(lm)for(const i of[15,16])glove((1-lm[i].x)*W,lm[i].y*H,22*u,"#2c6fd1");
+  g.restore();
+  if(hurt){g.fillStyle=`rgba(216,30,30,${.55*hurt})`;g.fillRect(0,0,W,H)}
+  if(S.phase==="setup"){text(lm?"Hold your guard stance":"Step into view",W/2,H/2,34);if(lm)text(String(Math.max(0,Math.ceil((5000-(now-S.t0))/1000))),W/2,H/2+70,60,"#ffc93c");return}
+  S.fx=S.fx.filter(f=>now-f.t<350);
+  for(const f of S.fx){const q=(now-f.t)/350;g.strokeStyle="#ffc93c";g.lineWidth=6*(1-q);for(let k=0;k<8;k++){const c=Math.cos(k*.785),n=Math.sin(k*.785),a=(20+60*q)*u,b=(45+80*q)*u;g.beginPath();g.moveTo(f.x+c*a,f.y+n*a);g.lineTo(f.x+c*b,f.y+n*b);g.stroke()}text(f.w,f.x,f.y-30*q,34,"#ffc93c")}
+  text(Math.max(0,Math.ceil((S.end-now)/1000))+"s",W/2,34,30);
+  text("Score "+S.score,W/2,H-16,28);
+  if(S.mode==="fight"){
+    const bar=(x,v,c,label)=>{g.fillStyle="#0008";g.fillRect(x,48,W*.36,14);g.fillStyle=c;g.fillRect(x,48,W*.36*Math.max(v,0)/100,14);text(label,x+W*.18,40,20)};
+    bar(12,S.me,"#2fbf71","You");bar(W*.64-12,S.foe,"#ff4b40","CPU");
+    if(S.atk)text(S.atk.tip,W/2,H*.82,44,"#ffc93c");
+    else if(now<S.openUntil)text("Swing now!",W/2,H*.82,44,"#2fbf71");
+  }
+  if(S.mode==="combos"&&S.combo)text(S.combo.seq.map((n,i)=>i<S.combo.i?"✓":n).join("  "),W/2,H*.84,52,"#ffc93c");
+  if(now<S.msgEnd)text(S.msg,W/2,H*.64,48);
+}
+
+function frame(){
+  if(!S)return;
+  const now=performance.now();
+  if(video.readyState>=2){
+    if(cv.width!==video.videoWidth){cv.width=video.videoWidth;cv.height=video.videoHeight}
+    const res=pose.detectForVideo(video,now),lm=res.landmarks?.[0];
+    if(lm)update(lm,res.worldLandmarks[0],now);else if(S.phase==="setup")S.t0=now;
+    draw(lm,now);
+    if(S.phase==="play"&&now>=S.end){finish();return}
+  }
+  raf=requestAnimationFrame(frame);
+}
+
+function stop(){
+  cancelAnimationFrame(raf);stream?.getTracks().forEach(t=>t.stop());stream=null;S=null;
+  lock?.release().catch(()=>{});$("go").textContent="Start";
+}
+
+function finish(){
+  const avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0;
+  const mins=S.len/60,lines=["Round over. Score "+S.score,
+    `Punches: ${S.punches} (${Math.round(S.punches/mins)} a minute)`,
+    `Arm speed: ${avg(S.speeds).toFixed(1)} (compare with your own rounds)`,
+    `Arm extension: ${Math.round(avg(S.exts)*100)}%`,
+    `Hands up on guard: ${Math.round(100*S.guardOn/(S.frames||1))}% of the time`];
+  if(S.mode==="fight")lines.push(`Attacks avoided: ${S.avoided} of ${S.thrown}`,`Knockdowns: ${S.kos}`);
+  if(S.mode==="targets")lines.push(`Targets hit: ${S.avoided} of ${S.thrown}`);
+  if(S.mode==="combos")lines.push(`Combos landed: ${S.done} of ${S.tried}`);
+  const key="best-"+S.mode+"-"+S.len+"-"+S.level;
+  try{const best=Math.max(S.score,+localStorage.getItem(key)||0);localStorage.setItem(key,best);lines.push("Your best: "+best)}catch(e){}
+  $("report").textContent=lines.join("\n");$("report").hidden=false;say("Round over");stop();
+}
+
+$("go").onclick=async()=>{
+  if(S){stop();return}
+  $("report").hidden=true;$("go").disabled=true;$("go").textContent="Loading…";
+  try{
+    ac=ac||new (window.AudioContext||window.webkitAudioContext)();ac.resume();say("Get ready");
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user",width:{ideal:640},height:{ideal:480}},audio:false});
+    video.srcObject=stream;await video.play();
+    await load();
+    S=newState(performance.now());$("go").textContent="Stop";
+    navigator.wakeLock?.request("screen").then(l=>lock=l).catch(()=>{});
+    cv.scrollIntoView({block:"nearest"});frame();
+  }catch(e){
+    stream?.getTracks().forEach(t=>t.stop());$("go").textContent="Start";
+    $("report").textContent="Could not start: "+e.message+"\nAllow the camera, and open this page from an https address with an internet connection.";$("report").hidden=false;
+  }
+  $("go").disabled=false;
+};
+</script>
+</body>
+</html>
