@@ -25,6 +25,7 @@ p{margin:0;color:#a2a9b5}
 <select id="mode" aria-label="Game"><option value="fight">Fight the computer</option><option value="targets">Smash what flies at you</option><option value="combos">Pad work: copy the combos</option></select>
 <select id="len" aria-label="Round length"><option value="60">1 minute</option><option value="120">2 minutes</option><option value="180">3 minutes</option></select>
 <select id="level" aria-label="Difficulty"><option value="1.6">Easy</option><option value="1.1">Medium</option><option value="0.75">Hard</option></select>
+<select id="sens" aria-label="Punch sensitivity"><option value="0.16">Normal sensitivity</option><option value="0.11">Catch more punches</option><option value="0.24">Catch fewer punches</option></select>
 <select id="stance" aria-label="Stance"><option value="L">Left foot forward</option><option value="R">Right foot forward</option></select>
 </div>
 <div class="row"><button id="go">Start</button></div>
@@ -50,7 +51,8 @@ async function load(){
   if(pose)return;
   const {PoseLandmarker,FilesetResolver}=await import(V+"/vision_bundle.mjs");
   const files=await FilesetResolver.forVisionTasks(V+"/wasm");
-  pose=await PoseLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:MODEL},runningMode:"VIDEO",numPoses:1});
+  const make=delegate=>PoseLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:MODEL,delegate},runningMode:"VIDEO",numPoses:1});
+  try{pose=await make("GPU")}catch(e){pose=await make("CPU")}
 }
 
 function newState(now){
@@ -60,23 +62,31 @@ function newState(now){
     me:100,foe:100,hitAt:-999,hurtAt:-999,mitt:{"1":-999,"2":-999},fx:[],swing:null,head:{x:320,y:140},wr:[],sw:120,kos:0,atk:null,nextAtk:now+3000,openUntil:0,target:null,combo:null,done:0,tried:0};
 }
 
-/* one punch = arm goes from bent to nearly straight while the hand is up */
+/* a punch is a quick gain in how far the hand is out (straighter arm or closer to the camera),
+   measured against the last moment, so it does not need a perfectly straight arm */
 function readArm(side,lm,w,now,sw){
-  const [s,e,wr]=side==="L"?[11,13,15]:[12,14,16];
+  const [sh,e,wr]=side==="L"?[11,13,15]:[12,14,16];
   const h=S.hands[side];
-  if((lm[wr].visibility??1)<.5){h.armed=false;h.v=0;return}
-  const reach=dist(w[s],w[wr])/(dist(w[s],w[e])+dist(w[e],w[wr])||1);
+  if((lm[wr].visibility??1)<.3){h.hist=[];h.v=0;return}
+  const len=dist(w[sh],w[e])+dist(w[e],w[wr])||1;
+  const reach=dist(w[sh],w[wr])/len;
+  const forward=((w[sh].z||0)-(w[wr].z||0))/len;
+  const out=(reach+Math.max(forward,0))/2;
   const dt=Math.max((now-h.t)/1000,.001);
   const x=lm[wr].x*cv.width,y=lm[wr].y*cv.height;
   h.v=Math.hypot(x-h.x,y-h.y)/sw/dt;
-  const up=w[wr].y-w[s].y<.25;
-  if(reach<.72){h.armed=true;h.minT=now;h.min=reach}
-  if(h.armed&&up&&reach>.86){
-    h.armed=false;
-    const secs=Math.max((now-h.minT)/1000,.05);
-    punch(side,reach,(reach-h.min)/secs,now);
+  Object.assign(h,{t:now,x,y});
+  h.hist=(h.hist||[]).filter(p=>now-p.t<450);
+  const up=w[wr].y-w[sh].y<.3, need=+$("sens").value;
+  if(h.wait){h.peak=Math.max(h.peak,out);if(out<h.peak-need*.5){h.wait=false;h.hist=[]}}
+  if(!h.wait&&up&&h.hist.length){
+    const low=h.hist.reduce((a,b)=>b.o<a.o?b:a);
+    if(out-low.o>need){
+      h.wait=true;h.peak=out;h.last=now;
+      punch(side,reach,(out-low.o)*len/Math.max((now-low.t)/1000,.05)*5,now);
+    }
   }
-  Object.assign(h,{reach,t:now,x,y});
+  h.hist.push({t:now,o:out});
 }
 
 function punch(side,ext,speed,now){
@@ -123,7 +133,7 @@ function targets(now,lm,sw){
   if(p>=1){S.target=null;S.hurtAt=now;beep(150);msg("Missed",now,500);return}
   if(p<.45)return;
   for(const h of Object.values(S.hands)){
-    if(Math.hypot(h.x-t.x,h.y-t.y)<t.r&&h.v>1.2){S.avoided++;S.score+=100;beep(880);S.fx.push({x:t.x,y:t.y,t:now,w:"SMASH!"});S.target=null;return}
+    if(Math.hypot(h.x-t.x,h.y-t.y)<t.r&&(h.v>.9||now-h.last<300)){S.avoided++;S.score+=100;beep(880);S.fx.push({x:t.x,y:t.y,t:now,w:"SMASH!"});S.target=null;return}
   }
 }
 
@@ -145,7 +155,7 @@ function update(lm,w,now){
     if(!seen){S.t0=now;return}
     if(now-S.t0>5000){S.base={x:nose.x,y:nose.y,sx,sy};S.phase="play";S.end=now+S.len*1000;S.nextAtk=now+2000;say("Fight")}
   }
-  readArm("L",lm,w,now,sw);readArm("R",lm,w,now,sw);
+  if(S.lastDet===now){readArm("L",lm,w,now,sw);readArm("R",lm,w,now,sw)}
   if(S.phase!=="play")return;
   const guard=[15,16].every(i=>lm[i].y*cv.height<sy*cv.height+sw*.3&&Math.abs(lm[i].x-nose.x)*cv.width<sw*.9);
   const dx=(nose.x-S.base.x)*cv.width/sw, dy=(nose.y-S.base.y)*cv.height/sw;
@@ -248,9 +258,16 @@ function frame(){
   const now=performance.now();
   if(video.readyState>=2){
     if(cv.width!==video.videoWidth){cv.width=video.videoWidth;cv.height=video.videoHeight}
-    const res=pose.detectForVideo(video,now),lm=res.landmarks?.[0];
-    if(lm)update(lm,res.worldLandmarks[0],now);else if(S.phase==="setup")S.t0=now;
-    draw(lm,now);
+    /* only track when the camera has a new picture; redraw every screen refresh */
+    if(video.currentTime!==S.seen){
+      S.seen=video.currentTime;
+      const res=pose.detectForVideo(video,now);
+      S.lm=res.landmarks?.[0];S.wl=res.worldLandmarks?.[0];
+      S.fps=S.lastDet?(S.fps||0)*.9+100/(now-S.lastDet):0;S.lastDet=now;
+    }
+    if(S.lm)update(S.lm,S.wl,now);else if(S.phase==="setup")S.t0=now;
+    draw(S.lm,now);
+    text("tracking "+Math.round(S.fps||0)+"/sec",70,cv.height-16,14);
     if(S.phase==="play"&&now>=S.end){finish();return}
   }
   raf=requestAnimationFrame(frame);
