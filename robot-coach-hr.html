@@ -38,6 +38,8 @@ p{margin:0;color:var(--dim);font-size:14px}
 <div class="row"><select id="stance" aria-label="Stance"><option value="L">Left foot forward</option><option value="R">Right foot forward</option></select><button id="voice">Voice on</button></div>
 <div class="row"><label><input type="checkbox" id="ducks" checked> Ducks</label><label><input type="checkbox" id="knees"> Knees</label><label><input type="checkbox" id="boss" checked> Boss round</label></div>
 <div class="row"><label><input type="checkbox" id="feet" checked> Footwork</label><label><input type="checkbox" id="punchout" checked> Punch-out finisher</label><label><input type="checkbox" id="nonstop" checked> Short gaps</label><label><input type="checkbox" id="march" checked> Move on easy rounds</label></div>
+<div class="row"><select id="gear" aria-label="Workout type"><option value="air">Shadowboxing (no bag)</option><option value="bag">Punching bag</option></select></div>
+<div class="row"><select id="breaks" aria-label="Breaks"><option value="5">Break every 5 rounds</option><option value="3">Break every 3 rounds</option><option value="1">Break after every round</option></select></div>
 <div class="row"><select id="speed" aria-label="Move speed"><option value="1.35">Slow moves</option><option value="1" selected>Normal moves</option><option value="0.7">Fast moves</option></select></div>
 <div class="row"><select id="learn" aria-label="Learn mode"><option value="">Learn mode: off</option></select></div>
 <p id="tip"></p>
@@ -61,13 +63,15 @@ const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch(e){re
 const keep=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}};
 let history=load("coachLog",[]),mine=load("coachCombos",[]),draft=[],active=0,roundsDone=0;
 const rank=()=>1+Math.floor(history.length/3);
-let pace=1,po=false,coachClock=0,steps=[],i=0,t=0,running=false,last=0,seq=[],k=0,mt=0,gap=0,voice=true,ac=null,lock=null,lastBeep=-1;
+let bagHit=-1e9,pace=1,po=false,coachClock=0,steps=[],i=0,t=0,running=false,last=0,seq=[],k=0,mt=0,gap=0,voice=true,ac=null,lock=null,lastBeep=-1;
 function build(){
  const hard=Math.min(45,+$("level").value+5*Math.min(rank()-1,2)),total=+$("len").value*60,warm=total>600?180:90,cool=total>600?120:60;
  steps=[{n:"Warm-up",d:warm,type:"warm"}];
- const n=Math.floor((total-warm-cool)/60);
- for(let r=1;r<=n;r++){steps.push({n:"Hard "+r+" of "+n,d:hard,type:"hard"});steps.push({n:"Easy",d:60-hard,type:"easy"})}
- if($("boss").checked){const b=steps[steps.length-2];b.n="BOSS ROUND";b.boss=true}
+ const every=+$("breaks").value,budget=total-warm-cool,rest=every===1?60-hard:60;
+ let used=0,n=0;
+ while(used+hard+(n&&n%every===0?rest:0)<=budget){used+=hard+(n&&n%every===0?rest:0);n++}
+ for(let r=1;r<=n;r++){steps.push({n:"Hard "+r+" of "+n,d:hard,type:"hard"});if(r%every===0&&r<n)steps.push({n:"Break",d:rest,type:"easy"})}
+ if($("boss").checked){const b=steps[steps.length-1];b.n="BOSS ROUND";b.boss=true}
  steps.push({n:"Cooldown",d:cool,type:"cool"});
 }
 const say=s=>{if(!voice||!window.speechSynthesis)return;speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(s);u.rate=1.15;speechSynthesis.speak(u)};
@@ -81,15 +85,15 @@ function step(dt){
  const c=Math.ceil(left);if(c<=3&&c!==lastBeep){lastBeep=c;beep(650)}
  if(s.type==="cool")return;
  if(s.type==="easy"&&$("march").checked){seq=[];return}
- if(s.type==="hard"&&$("punchout").checked&&left<=10&&!po){po=true;seq=[..."12".repeat(20)];k=0;mt=0;gap=0;say("Punch out! Fast jab cross")}
+ if(s.type==="hard"&&$("punchout").checked&&left<=10&&!po){po=true;seq=[..."12".repeat(20)];k=0;mt=0;gap=0;say($("gear").value==="bag"?"Punch out! Fast and light on the bag":"Punch out! Fast jab cross")}
  if(gap>0){gap-=dt;if(gap<=0){
    let pool=s.type==="hard"?tiers.slice(0,Math.min(rank(),3)).flat().filter(c=>c!=="1"):s.type==="warm"?["1","12","112","123"]:["1","12"];
    if($("knees").checked&&s.type==="hard")pool=pool.concat(["12N","NN","565N"]);
    if($("only").checked&&mine.length&&s.type==="hard")pool=mine;
    let pick=pool[Math.floor(Math.random()*pool.length)];
-   if(!$("ducks").checked)pick=pick.replace(/D/g,"");
+   if(!$("ducks").checked||$("gear").value==="bag")pick=pick.replace(/D/g,"");
    if(!$("knees").checked)pick=pick.replace(/N/g,"");
-   seq=[...(pick||"12")];if($("feet").checked&&s.type==="hard")seq.push("fblr"[Math.floor(Math.random()*4)]);k=0;mt=0;say(seq.map(m=>names[m].toLowerCase()).join(", "))}
+   seq=[...(pick||"12")];if($("feet").checked&&s.type==="hard"){const steps_=$("gear").value==="bag"?"lr":"fblr";seq.push(steps_[Math.floor(Math.random()*steps_.length)])};k=0;mt=0;say(seq.map(m=>names[m].toLowerCase()).join(", "))}
   return}
  mt+=dt;if(mt>=moveTime()*(seq[k]==="N"?1.35:1)){mt=0;k++;if(k>=seq.length){seq=[];gap={hard:$("nonstop").checked?.05:.6,warm:2,easy:2.5}[s.type]}}
 }
@@ -106,6 +110,22 @@ function punchPath(n){
 }
 function at(P,q){const m=1-q,f=k=>m*m*m*P.a[k]+3*m*m*q*P.c1[k]+3*m*q*q*P.c2[k]+q*q*q*P.end[k];return{x:f("x"),y:f("y")}}
 function arrow(x,y,dx,dy,c){g.strokeStyle=c;g.lineWidth=18;g.lineCap=g.lineJoin="round";g.beginPath();g.moveTo(x,y);g.lineTo(x+dx,y+dy);const n=Math.atan2(dy,dx);for(const o of[-.7,.7]){g.moveTo(x+dx,y+dy);g.lineTo(x+dx-40*Math.cos(n+o),y+dy-40*Math.sin(n+o))}g.stroke()}
+/* 3D ring: floor lines meet at a horizon, ropes and corner posts give depth */
+function ring(now,dx){
+ const vx=300-dx*.35,hz=300,sky=g.createLinearGradient(0,100,0,545);
+ sky.addColorStop(0,"#05060d");sky.addColorStop(.45,"#1d2354");sky.addColorStop(.46,"#202a44");sky.addColorStop(1,"#0d111c");
+ g.fillStyle=sky;g.fillRect(0,100,600,445);
+ g.save();g.beginPath();g.rect(0,100,600,445);g.clip();
+ for(let k=0;k<5;k++){const x=60+k*120,l=g.createRadialGradient(x,115,2,x,115,45);l.addColorStop(0,"#ffffffcc");l.addColorStop(1,"#ffffff00");g.fillStyle=l;g.fillRect(x-45,100,90,60)}
+ g.strokeStyle="#35e0ff44";g.lineWidth=2;g.beginPath();
+ for(let k=-6;k<=6;k++){g.moveTo(vx+k*28,hz);g.lineTo(vx+k*150,545)}
+ for(let k=0;k<7;k++){const y=hz+245*(k/6)**2;g.moveTo(0,y);g.lineTo(600,y)}
+ g.stroke();g.lineCap="round";
+ [["#ff3d6e",175],["#f3f1ea",218],["#35e0ff",261]].forEach(([c,y])=>{g.strokeStyle=c;g.lineWidth=5;g.beginPath();g.moveTo(-10,y+120);g.lineTo(vx-190,y);g.lineTo(vx+190,y);g.lineTo(610,y+120);g.stroke()});
+ g.strokeStyle="#8b98a9";g.lineWidth=12;g.beginPath();for(const x of[vx-190,vx+190]){g.moveTo(x,160);g.lineTo(x,335)}g.stroke();
+ g.fillStyle="#0007";g.beginPath();g.ellipse(300+dx,538,130,18,0,0,7);g.fill();
+ g.restore();
+}
 function draw(now){
  const s=steps[i],m=seq.length&&gap<=0?seq[k]:null,q=m?Math.min(mt/(moveTime()*(m==="N"?1.35:1)),1):0;
  /* show the path first, then throw, hold at the end, pull back */
@@ -118,9 +138,20 @@ function draw(now){
  const move=Math.sin(q*Math.PI),resting=s.type==="easy"&&$("march").checked&&!m&&!$("learn").value,shuffle=resting&&Math.floor(t/10)%2===1;
  const dx=m==="S"?move*95:m==="l"?-move*90:m==="r"?move*90:shuffle&&running?Math.sin(now/320)*70:0;
  const dy=bounce+(m==="D"?move*90:m==="f"?-move*45:m==="b"?move*35:0);
- /* target pad */
+ ring(now,dx);
+ /* target pad or hanging bag */
  const hit=p>=.95&&/\d/.test(m||"");
+ if($("gear").value==="bag"){
+  /* the bag swings after each hit */
+  if(hit)bagHit=now;
+  const age=(now-bagHit)/1000,swing=Math.sin(age*9)*.12*Math.exp(-age*2.5);
+  g.save();g.translate(300,100);g.rotate(swing);
+  g.strokeStyle="#8b98a9";g.lineWidth=6;g.beginPath();g.moveTo(0,0);g.lineTo(-40,30);g.moveTo(0,0);g.lineTo(40,30);g.stroke();
+  box(-62,28,124,265,40,hit?"#c0453c":"#8f2f2a");box(-62,62,124,16,0,"#10131a");box(-62,243,124,16,0,"#10131a");
+  g.restore();
+ }else{
  ball(300,175,hit?54:44,hit?colors[m]:"#3a4454");ball(300,175,16,"#222a36");
+ }
  if(hit)text("POW",300,130,30,colors[m]);
  g.save();g.translate(dx,dy);
  box(220,330,160,150,34,s.boss?"#8f2f2a":"#8b98a9");box(275,350,50,105,14,"#667386");
@@ -171,7 +202,7 @@ $("go").onclick=()=>{
 };
 $("skip").onclick=()=>enter(Math.min(i+1,steps.length-1));
 function reset(){stop();$("go").textContent="Start";pace=1;active=roundsDone=peak=sum=count=0;recAt=null;rec=null;$("alert").hidden=true;build();enter(0)}
-$("reset").onclick=reset;$("level").onchange=reset;$("len").onchange=reset;$("boss").onchange=reset;
+$("reset").onclick=reset;$("level").onchange=reset;$("len").onchange=reset;$("boss").onchange=reset;$("breaks").onchange=reset;
 $("voice").onclick=()=>{voice=!voice;$("voice").textContent=voice?"Voice on":"Voice off";if(!voice)window.speechSynthesis&&speechSynthesis.cancel()};
 /* log */
 function showLog(){
